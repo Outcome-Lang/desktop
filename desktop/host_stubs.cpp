@@ -30,7 +30,7 @@ extern "C" {
 #include <caml/mlvalues.h>
 #include <caml/signals.h>
 void ol_push_event(int kind, int h, const char *data, size_t len, int code);
-void ol_set_wake(void (*f)(void));
+void ol_set_wake(int (*f)(void));
 }
 
 #ifdef _WIN32
@@ -224,7 +224,10 @@ static void push_ev(host_ev e) {
 }
 
 // from any thread (pty_stubs.c, the windows' loop): OCaml's thread handles the events
-static void ol_wake(void) { push_ev(host_ev{false, {}, {}, {}}); }
+static int ol_wake(void) {
+  push_ev(host_ev{false, {}, {}, {}});
+  return 1;
+}
 #else
 // elsewhere OCaml runs on the main thread, so a job runs at once
 static bool on_main(std::function<void()> f) {
@@ -314,6 +317,9 @@ static LRESULT CALLBACK msg_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
 
 static void ensure_msg_window() {
   if (msg_hwnd) return;
+  // the DLLs loaded from now on come from the program's own folder or the
+  // system's, never from the folder it was started in, or one on PATH
+  SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
   CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
   WNDCLASSEXW wc{};
   wc.cbSize = sizeof wc;
@@ -324,10 +330,9 @@ static void ensure_msg_window() {
   msg_hwnd = CreateWindowExW(0, L"ol_desktop_host", nullptr, 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, wc.hInstance, nullptr);
 }
 
-// from any thread (pty_stubs.c): run the host's event handler on the main thread
-static void ol_wake(void) {
-  if (msg_hwnd) PostMessageW(msg_hwnd, MSG_WAKE, 0, 0);
-}
+// from any thread (pty_stubs.c): run the host's event handler on the main
+// thread; 0 when the wake could not be sent (no window yet)
+static int ol_wake(void) { return msg_hwnd && PostMessageW(msg_hwnd, MSG_WAKE, 0, 0); }
 
 // a window the user closes: the app hears of it (unless it is the last,
 // which ends the loop), and its web view is freed after
@@ -446,9 +451,10 @@ static void os_notify(const char *title, const char *body, int key, const char *
 // ---------- macOS and Linux ----------
 
 #ifndef __APPLE__
-static void ol_wake(void) {
+static int ol_wake(void) {
   webview_t w = first_wv; // never freed off Windows
   if (w) webview_dispatch(w, [](webview_t, void *) { wake_now(); }, nullptr);
+  return w != nullptr;
 }
 #endif
 

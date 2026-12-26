@@ -2,7 +2,7 @@
    the command line (pty_stubs.c, cli_stubs.c), and the small pieces of the
    host that carry their values: the ticket table, the 4 MB cut, the
    environment scrub. A library of its own, so the self-test
-   (Shim_selftest, `ol-desktop --selftest`, runtime/desktop/shim_check.ml)
+   (Shim_selftest, `ol-desktop --selftest`, desktop/shim_check.ml)
    runs them without the windows. Their contracts: docs/language.md, "What is
    trusted", the desktop host. *)
 
@@ -11,10 +11,14 @@ external pty_write : int -> string -> unit = "ol_pty_write"
 external pty_resize : int -> int -> int -> unit = "ol_pty_resize"
 external pty_kill : int -> unit = "ol_pty_kill"
 external pty_free : int -> unit = "ol_pty_free"
+external pty_behind : int -> int -> unit = "ol_pty_behind"
+external pty_kill_all : unit -> unit = "ol_pty_kill_all"
+external wake_again : unit -> unit = "ol_wake_again"
 external pty_poll : unit -> (int * int * int * string) list = "ol_pty_poll"
 external exec_spawn : string -> string -> string list -> string -> int = "ol_exec_spawn"
 external unsetenv : string -> unit = "ol_unsetenv"
 external cli_start : unit -> int = "ol_cli_start"
+external cli_token_set : string -> unit = "ol_cli_token"
 external cli_reply : int -> string -> unit = "ol_cli_reply"
 external cli_random_hex : unit -> string = "ol_cli_random_hex"
 
@@ -23,6 +27,7 @@ external test_push : int -> int -> string -> int -> unit = "ol_shim_push"
 external test_burst : int -> int -> int -> unit = "ol_shim_burst"
 external test_console_utf8 : unit -> unit = "ol_shim_console_utf8"
 external test_term_size : unit -> int * int = "ol_shim_term_size"
+external test_handles : unit -> int = "ol_shim_handles"
 
 (* the kinds of events (pty_stubs.c, cli_stubs.c, host_stubs.cpp) *)
 let ev_data = 0

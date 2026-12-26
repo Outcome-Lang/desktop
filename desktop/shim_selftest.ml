@@ -1,4 +1,4 @@
-(* The natives' self-test: `ol-desktop --selftest`, and runtime/desktop/
+(* The natives' self-test: `ol-desktop --selftest`, and desktop/
    shim_check.ml (the same, without the windows, in `dune test`). Each
    check runs a native round trip with edge values and compares what comes
    back; no window opens, and nothing touches the clipboard, a dialog or a
@@ -154,6 +154,13 @@ let pty_wait_exit ?secs what h = fst (wait_event ?secs what ev_exit h)
    client's socket, the connection's number and the line as it came *)
 let cli_port = lazy (cli_start ())
 
+(* a read that waits so many seconds at most: None when nothing came. (Not
+   SO_RCVTIMEO: on Windows, OCaml's counts milliseconds.) *)
+let read_within s secs b =
+  match Unix.select [ s ] [] [] secs with
+  | [], _, _ -> None
+  | _ -> Some (try Unix.read s b 0 (Bytes.length b) with Unix.Unix_error _ -> 0)
+
 let cli_request req =
   let port = Lazy.force cli_port in
   let s = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
@@ -270,7 +277,7 @@ let checks () =
         Sys.mkdir sub 0o755;
         let code, d = exec_wait ~cwd:sub "pwd" (run [ "pwd" ]) in
         let norm s =
-          let s = if windows then String.lowercase_ascii s else s in
+          let s = if windows then String.map (function '/' -> '\\' | c -> c) (String.lowercase_ascii s) else s in
           if String.length s > 1 && (s.[String.length s - 1] = '/' || s.[String.length s - 1] = '\\') then String.sub s 0 (String.length s - 1) else s
         in
         check (Printf.sprintf "exit code %d" code) (code = 0);
@@ -417,14 +424,12 @@ let checks () =
         (* numbers that are the connection's modulo 2^32 are not it *)
         List.iter (fun x -> cli_reply x "wrong") [ -1; 64; (1 lsl 32) + conn; (1 lsl 40) + conn; max_int; min_int ];
         cli_reply conn ("answer " ^ utf8_line ^ "\n");
-        Unix.setsockopt_float s Unix.SO_RCVTIMEO 8.;
         let t0 = Unix.gettimeofday () in
         let b = Buffer.create 64 and chunk = Bytes.create 4096 in
         let rec loop () =
-          match Unix.read s chunk 0 4096 with
-          | 0 -> ()
-          | n -> Buffer.add_subbytes b chunk 0 n; loop ()
-          | exception Unix.Unix_error _ -> ()
+          match read_within s 8. chunk with
+          | None | Some 0 -> ()
+          | Some n -> Buffer.add_subbytes b chunk 0 n; loop ()
         in
         loop ();
         Unix.close s;
@@ -441,7 +446,87 @@ let checks () =
         Unix.close s;
         Unix.sleepf 0.2;
         cli_reply conn (String.make (8 lsl 20) 'z');
-        (match cli_start () with _ -> failwith "a second listener started" | exception Failure _ -> ()) ) ]
+        (match cli_start () with _ -> failwith "a second listener started" | exception Failure _ -> ()) );
+    ( "cli: a client without the token gets nothing kept; with it, 5 s in all for its line",
+      fun () ->
+        ignore (Lazy.force cli_port);
+        cli_token_set "0123456789abcdef";
+        let connect () =
+          let s = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+          Unix.connect s (Unix.ADDR_INET (Unix.inet_addr_loopback, Lazy.force cli_port));
+          s
+        in
+        (* seconds till the host closes it, given a byte now and then *)
+        let closed ~drip s =
+          let t0 = Unix.gettimeofday () and b = Bytes.create 4096 in
+          let rec go () =
+            let t = Unix.gettimeofday () -. t0 in
+            if t > 12. then t
+            else
+              match read_within s 0.5 b with
+              | Some 0 -> t
+              | Some _ -> go ()
+              | None ->
+                  if drip then (try ignore (Unix.write_substring s "x" 0 1) with Unix.Unix_error _ -> ());
+                  go ()
+          in
+          let t = go () in
+          Unix.close s;
+          t
+        in
+        let wrong = connect () in
+        ignore (Unix.write_substring wrong (String.make 64 'x') 0 64);
+        let t = closed ~drip:false wrong in
+        check (Printf.sprintf "a wrong token was let go after %.1f s" t) (t < 2.);
+        let slow = connect () in
+        ignore (Unix.write_substring slow "0123456789abcdef\tread" 0 21);
+        let t = closed ~drip:true slow in
+        check (Printf.sprintf "a slow line was let go after %.1f s" t) (t > 3. && t < 8.);
+        let s, conn, line = cli_request "0123456789abcdef\tread\n" in
+        check ("the request came as " ^ show line) (line = "0123456789abcdef\tread");
+        cli_reply conn "";
+        Unix.close s;
+        cli_token_set "" );
+    ( "terminals, one after another, give back what they held",
+      fun () ->
+        let one () =
+          let h = pty_spawn (run [ "exit"; "0" ]) "" [] 80 24 in
+          ignore (pty_wait_exit "its exit" h);
+          pty_free h
+        in
+        for _ = 1 to 3 do one () done;
+        Unix.sleepf 0.5;
+        let before = test_handles () in
+        for _ = 1 to 20 do one () done;
+        let rec settled k =
+          let now = test_handles () in
+          if now <= before + 15 || k = 0 then now else (Unix.sleepf 0.25; settled (k - 1))
+        in
+        let after = settled 20 in
+        check (Printf.sprintf "the host holds %d handles after 20 terminals, %d before" after before) (after <= before + 15) );
+    ( "a command's program is not looked for in the current folder",
+      fun () ->
+        (* (with the variable set, Windows does not, whatever the host does) *)
+        if windows && Sys.getenv_opt "NoDefaultCurrentDirectoryInExePath" = None then begin
+          let here = Sys.getcwd () in
+          let copy = Filename.concat dir "ol-planted.exe" in
+          let ic = open_in_bin Sys.executable_name in
+          let s = really_input_string ic (in_channel_length ic) in
+          close_in ic;
+          ignore (file "ol-planted.exe" s);
+          Fun.protect
+            ~finally:(fun () -> Sys.chdir here; Sys.remove copy)
+            (fun () ->
+              Sys.chdir dir;
+              (match exec_wait "a planted command" "ol-planted --shim-helper exit 7" with
+               | c, _ -> check "it ran, as a command" (c <> 7)
+               | exception Failure e when not (contains e "timed out") -> ());
+              (match pty_spawn "ol-planted --shim-helper exit 7" "" [] 80 24 with
+               | h -> check "it ran, in a terminal" (pty_wait_exit "the planted one" h <> 7); pty_free h
+               | exception Failure e when not (contains e "it ran") -> ());
+              let _, d = exec_wait "the environment" (run [ "env" ]) in
+              check "the processes were told so too" (not (contains d "NoDefaultCurrentDirectoryInExePath")))
+        end ) ]
 
 let run ?(extra = []) () =
   (try Unix.mkdir dir 0o755 with Unix.Unix_error (Unix.EEXIST, _, _) -> ());

@@ -20,6 +20,18 @@
  (deps (glob_files ../std/*.ol))
  (libraries oc_core zarith unix ollang olc digestif.c))
 
+; More terminals in a run of the host than it has places for (4096), one after
+; another: each gives its place back. Not on Windows, where they take minutes.
+(rule
+ (alias runtest)
+ (enabled_if (= %{os_type} Unix))
+ (action (run %{exe:many_terminals.exe})))
+
+(executable
+ (name many_terminals)
+ (modules many_terminals)
+ (libraries unix ol_shim))
+
 (executable
  (name desktop_wasm_support)
  (modules desktop_wasm_support)

@@ -1,9 +1,15 @@
 /* The app's command line: `APP cli WORDS...` talks to the running app over
    a TCP connection to 127.0.0.1 (the port and a secret token are in the
    app's data directory, readable by its user only). A thread accepts
-   connections and reads one request line from each; the line becomes an
-   event (7) of its own, with the connection's number; the host answers with
-   ol_cli_reply, which writes the answer and closes the connection. */
+   connections, and one request line is read from each, on a thread of its
+   own; the line becomes an event (7), with the connection's number; the host
+   answers with ol_cli_reply, which writes the answer and closes the
+   connection.
+
+   Any process of the machine can connect. One that does not know the token
+   gets nothing kept for it: the line must start with the token (ol_cli_token
+   tells this file what it is), a connection has 5 s in all to send its
+   line, and only after the token is the rest of the line (up to 1 MB) read. */
 
 #define _GNU_SOURCE
 #ifdef _WIN32
@@ -16,6 +22,7 @@ typedef SOCKET sock_t;
 #define close_sock closesocket
 #else
 #include <arpa/inet.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <pthread.h>
@@ -41,7 +48,30 @@ typedef int sock_t;
 
 void ol_push_event(int kind, int h, const char *data, size_t len, int code);
 
-enum { EV_CLI = 7, MAX_CONNS = 64, MAX_LINE = 1 << 20 };
+enum { EV_CLI = 7, MAX_CONNS = 64, MAX_LINE = 1 << 20, MAX_TOKEN = 128, LINE_MS = 5000, REPLY_S = 5 };
+
+/* the token a request starts with ("": none set, as in the self-test) */
+static char token[MAX_TOKEN + 1];
+static size_t token_len = 0;
+
+static long long now_ms(void) {
+#ifdef _WIN32
+  return (long long)GetTickCount64();
+#else
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+#endif
+}
+
+static void nap(void) {
+#ifdef _WIN32
+  Sleep(50);
+#else
+  struct timespec ts = { 0, 50 * 1000000L };
+  nanosleep(&ts, NULL);
+#endif
+}
 
 static sock_t srv = BAD_SOCK;
 static sock_t conns[MAX_CONNS];
@@ -69,19 +99,18 @@ static void no_inherit(sock_t s) {
 #endif
 }
 
-/* a connection: a client that sends no line holds the command line up for
-   at most 10 s; one that has gone away does not end the host (SIGPIPE) */
+/* a connection: each wait for its bytes is short (serve counts the time in
+   all), a client that stops reading its answer is given up on, and one that
+   has gone away does not end the host (SIGPIPE) */
 static void conn_opts(sock_t c) {
   no_inherit(c);
 #ifdef _WIN32
-  DWORD rcv_ms = 10000;
-  DWORD snd_ms = 5000;
-  setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, (const char *)&rcv_ms, sizeof rcv_ms);
-  setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, (const char *)&snd_ms, sizeof snd_ms);
+  DWORD ms = 500, sms = REPLY_S * 1000;
+  setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, (const char *)&ms, sizeof ms);
+  setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, (const char *)&sms, sizeof sms);
 #else
-  struct timeval rtv = { 10, 0 };
-  struct timeval stv = { 5, 0 };
-  setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof rtv);
+  struct timeval tv = { 0, 500000 }, stv = { REPLY_S, 0 };
+  setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
   setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof stv);
 #ifdef SO_NOSIGPIPE
   int one = 1;
@@ -90,32 +119,52 @@ static void conn_opts(sock_t c) {
 #endif
 }
 
-/* One connection: read its request line within a total 10s wall-clock deadline
-   on its own worker thread so a trickling client cannot stall the acceptor. */
+/* One connection: its request line, as an event, read on a thread of its own
+   (a client that sends slowly does not hold up the others) and given up on
+   after LINE_MS in all. */
 static void serve(sock_t c) {
   conn_opts(c);
+  long long until = now_ms() + LINE_MS;
+  /* the token first, into a small buffer: nothing more is read, or kept,
+     for a client that does not have it */
+  char head[MAX_TOKEN + 1];
+  size_t have = 0, need = token_len ? token_len + 1 : 0;
+  while (have < need && now_ms() < until) {
+    int n = recv(c, head + have, (int)(need - have), 0);
+    if (n == 0) break;
+    if (n > 0) have += (size_t)n;
+#ifdef _WIN32
+    else if (WSAGetLastError() != WSAETIMEDOUT) break;
+#else
+    else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) break;
+#endif
+  }
+  if (need) {
+    unsigned char diff = have == need && (head[token_len] == '\t' || head[token_len] == '\n') ? 0 : 1;
+    for (size_t i = 0; i < token_len && i < have; i++) diff |= (unsigned char)(head[i] ^ token[i]);
+    if (diff) {
+      static const char no[] = "error: wrong token (is this the app's own command line?)\n";
+      send(c, no, (int)(sizeof no - 1), MSG_NOSIGNAL);
+      close_sock(c);
+      return;
+    }
+  }
   char *buf = malloc(MAX_LINE);
   if (!buf) { close_sock(c); return; }
-  size_t len = 0;
-  int got_line = 0;
-  time_t deadline = time(NULL) + 10;
-  while (len < MAX_LINE - 1) {
-    time_t now = time(NULL);
-    if (now >= deadline) break;
-    fd_set rfds;
-    FD_ZERO(&rfds);
-    FD_SET(c, &rfds);
-    struct timeval tv;
-    tv.tv_sec = (long)(deadline - now);
-    tv.tv_usec = 0;
-#ifdef _WIN32
-    int ready = select(0, &rfds, NULL, NULL, &tv);
-#else
-    int ready = select(c + 1, &rfds, NULL, NULL, &tv);
-#endif
-    if (ready <= 0) break;
+  memcpy(buf, head, have);
+  size_t len = have;
+  int got_line = memchr(buf, '\n', len) != NULL;
+  while (!got_line && len < MAX_LINE - 1 && now_ms() < until) {
     int n = recv(c, buf + len, (int)(MAX_LINE - 1 - len), 0);
-    if (n <= 0) break;
+    if (n == 0) break;
+    if (n < 0) {
+#ifdef _WIN32
+      if (WSAGetLastError() == WSAETIMEDOUT) continue;
+#else
+      if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) continue;
+#endif
+      break;
+    }
     len += (size_t)n;
     if (memchr(buf, '\n', len)) { got_line = 1; break; }
   }
@@ -149,7 +198,7 @@ static DWORD WINAPI acceptor(LPVOID p) {
   (void)p;
   for (;;) {
     sock_t c = accept(srv, NULL, NULL);
-    if (c == BAD_SOCK) break;
+    if (c == BAD_SOCK) { nap(); continue; } /* (a client gone already, or too many files open: the next one) */
     lock();
     int allow = active_readers < MAX_CONNS;
     if (allow) active_readers++;
@@ -178,7 +227,7 @@ static void *acceptor(void *p) {
   (void)p;
   for (;;) {
     sock_t c = accept(srv, NULL, NULL);
-    if (c == BAD_SOCK) break;
+    if (c == BAD_SOCK) { nap(); continue; } /* (a client gone already, or too many files open: the next one) */
     lock();
     int allow = active_readers < MAX_CONNS;
     if (allow) active_readers++;
@@ -224,13 +273,30 @@ value ol_cli_start(value unit) {
   socklen_t al = sizeof a;
   getsockname(srv, (struct sockaddr *)&a, &al);
 #ifdef _WIN32
-  CloseHandle(CreateThread(NULL, 0, acceptor, NULL, 0, NULL));
+  HANDLE th = CreateThread(NULL, 0, acceptor, NULL, 0, NULL);
+  int started = th != NULL;
+  if (started) CloseHandle(th);
 #else
   pthread_t th;
-  pthread_create(&th, NULL, acceptor, NULL);
-  pthread_detach(th);
+  int started = pthread_create(&th, NULL, acceptor, NULL) == 0;
+  if (started) pthread_detach(th);
 #endif
+  if (!started) {
+    close_sock(srv);
+    srv = BAD_SOCK;
+    caml_failwith("no thread for the command line");
+  }
   CAMLreturn(Val_int(ntohs(a.sin_port)));
+}
+
+/* The token every request starts with, before the listener starts. */
+value ol_cli_token(value t) {
+  size_t n = caml_string_length(t);
+  if (n > MAX_TOKEN || memchr(String_val(t), 0, n)) caml_failwith("the command line's token is too long");
+  memcpy(token, String_val(t), n);
+  token[n] = 0;
+  token_len = n;
+  return Val_unit;
 }
 
 typedef struct {

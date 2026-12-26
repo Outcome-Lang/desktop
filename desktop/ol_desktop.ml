@@ -1276,9 +1276,8 @@ let const_time_eq a b =
   end
 
 let start_cli () =
-  match cli_start () with
+  match cli_token := random_token (); cli_token_set !cli_token; cli_start () with
   | port ->
-      cli_token := random_token ();
       (try
          mkdir_p data_dir;
          write_file ~perms:0o600 (cli_file ()) (Printf.sprintf "{\"port\":%d,\"token\":\"%s\"}\n" port !cli_token)
@@ -2632,8 +2631,22 @@ let main () =
   save_state ();
   save_scrollback ();
   save_terms ();
-  (* the last window closed: no process outlives the app *)
-  Hashtbl.iter (fun _ p -> if p.alive then pty_kill p.h) procs
+  (* the last window closed: no process outlives the app. Each is asked to
+     end, and has a second and a half to (Windows ends them with the
+     console); what is still there then is ended. *)
+  Hashtbl.iter (fun _ p -> if p.alive then pty_kill p.h) procs;
+  if not Sys.win32 then begin
+    let running = Hashtbl.fold (fun _ p l -> if p.alive then p.h :: l else l) procs (Hashtbl.fold (fun h () l -> h :: l) dying []) in
+    let rec wait left tries =
+      if left <> [] && tries > 0 then begin
+        Unix.sleepf 0.02;
+        let ended = List.filter_map (fun (k, h, _, _) -> if k = ev_exit then Some h else None) (pty_poll ()) in
+        wait (List.filter (fun h -> not (List.mem h ended)) left) (tries - 1)
+      end
+    in
+    wait running 75;
+    pty_kill_all ()
+  end
 
 (* On macOS the app runs on a thread of its own and the main thread only runs
    the windows (wv_host, which never returns): the web view's JavaScriptCore
