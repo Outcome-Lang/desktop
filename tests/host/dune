@@ -1,0 +1,51 @@
+; The host itself, ol_desktop.ml, built against fake_host.c in place of
+; host_stubs.cpp: natives that open no window and play the pages' part from a
+; script. So its ticks, its terminals, its saved state and what it sends its
+; pages are checked on every OS without a web view (and ol_desktop.ml is
+; type-checked where ol-desktop is not built). The windows are checked by
+; ../window.
+
+(copy_files ../../desktop/ol_desktop.ml)
+
+(copy_files ../../desktop/assets.ml)
+
+(executable
+ (name ol_desktop)
+ (modules ol_desktop assets)
+ (libraries oc_core olart ol_shim ol_page_cache ol_desktop_engine zarith unix threads.posix)
+ (foreign_stubs
+  (language c)
+  (names fake_host)))
+
+(rule
+ (targets app.olapp app.build.log)
+ (deps app.ol shell.html (glob_files ../../std/*.ol))
+ (action
+  (with-stdout-to
+   app.build.log
+   (setenv OL_STD ../../std
+    (run %{exe:../../outcome-lang/runtime/bin/ol.exe} build app.ol app.olapp)))))
+
+(rule
+ (targets term.olapp term.build.log)
+ (deps term.ol shell.html (glob_files ../../std/*.ol))
+ (action
+  (with-stdout-to
+   term.build.log
+   (setenv OL_STD ../../std
+    (run %{exe:../../outcome-lang/runtime/bin/ol.exe} build term.ol term.olapp)))))
+
+(executable
+ (name checks)
+ (modules checks)
+ (libraries unix str))
+
+(rule
+ (alias runtest)
+ (deps app.olapp)
+ (action (run %{exe:checks.exe} %{exe:ol_desktop.exe} app.olapp)))
+
+(rule
+ (alias runtest)
+ (deps term.olapp)
+ (action (run %{exe:checks.exe} --terminals %{exe:ol_desktop.exe} term.olapp)))
