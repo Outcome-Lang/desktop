@@ -5,8 +5,32 @@
 // verified core and sends the result back to olhost._result. Widgets reach
 // the app's processes through olhost.pty; a terminal's bytes go straight
 // between the process and its widget, never through a tick.
+//
+// Whose calls the host takes. The web view puts the host's bindings
+// (__ol_tick, __ol_pty_input, ...) into every document the window loads, and
+// on Windows into every frame of it: a web page shown in an <iframe> has
+// them too. So a call counts only with the app's key as its first argument:
+// the host writes the key into the app's own page (window.__ol_key, in the
+// script before this one), this file takes it away at once and keeps it
+// here, and the bindings the app's page sees (this file's, and a widget's
+// __ol_term(...)) add it. A frame, or a page the window was led to, has the
+// bindings and no key: the host drops what they send (ol_desktop.ml, on_call).
 (function () {
   "use strict";
+  const G = typeof globalThis === "object" ? globalThis : window;
+  // only ever the window's own document, never a frame in it
+  if (window.top && window.top !== window) return;
+  const KEY = typeof window.__ol_key === "string" ? window.__ol_key : "";
+  try { delete window.__ol_key; } catch (_) { window.__ol_key = undefined; }
+  const keyed = name => {
+    const raw = G[name];
+    const f = (...args) => (typeof raw === "function" ? raw(KEY, ...args) : undefined);
+    try { G[name] = f; } catch (_) { /* the page keeps the web view's own, without the key */ }
+    return f;
+  };
+  const __ol_tick = keyed("__ol_tick"), __ol_pty_input = keyed("__ol_pty_input"), __ol_pty_resize = keyed("__ol_pty_resize"),
+    __ol_pty_snapshot = keyed("__ol_pty_snapshot"), __ol_pty_attach = keyed("__ol_pty_attach"), __ol_window = keyed("__ol_window"),
+    __ol_open = keyed("__ol_open"), __ol_term = keyed("__ol_term");
   const HIST_MAX = 2 * 1024 * 1024; // bytes of output kept per process, replayed to a new view
   const hist = new Map(); // pty id -> { chunks: Uint8Array[], size }
   const subs = new Map(); // pty id -> Set of callbacks
@@ -205,6 +229,42 @@
     e.stopPropagation();
     host.open(u.dataset.url);
   }, true);
+  // The window keeps the app's page, whatever is clicked: a link to a web
+  // page (http or https) opens in the system's browser, a link to a place in
+  // this page (#...) scrolls there, and any other does nothing. Otherwise the
+  // web view would follow it, and the page it led to would sit in the app's
+  // window. (The host refuses such a move too: host_stubs.cpp.) A link drawn
+  // with data-click is the app's click, as before.
+  const linkOf = e => {
+    const path = e.composedPath ? e.composedPath() : [];
+    for (const n of path.length ? path : [e.target])
+      if (n && n.tagName === "A" && n.hasAttribute && n.hasAttribute("href")) return n;
+    const t = e.target;
+    return t && t.closest ? t.closest("a[href]") : null;
+  };
+  const followLink = e => {
+    const a = linkOf(e);
+    if (!a) return;
+    const href = String(a.getAttribute("href") || "").replace(/^[\u0000- ]+/, "").replace(/[\t\n\r]/g, "");
+    if (href[0] === "#" && e.type === "click" && !(a.target && a.target !== "_self")) return;
+    e.preventDefault();
+    if (!a.hasAttribute("data-click") && /^https?:\/\//i.test(href) && (e.type === "click" || e.button === 1)) host.open(href);
+  };
+  document.addEventListener("click", followLink, true);
+  document.addEventListener("auxclick", followLink, true);
+  // (a form never takes the window elsewhere either; ol-dom.js turns the
+  // app's own into submitted facts)
+  document.addEventListener("submit", e => { if (!e.target || !e.target._ol) e.preventDefault(); }, true);
+  window.open = url => { if (/^https?:\/\//i.test(String(url || ""))) host.open(String(url)); return null; };
+  // A file dropped where nothing takes files would be opened by the web view
+  // in the app's window: only what an element takes (a [data-files] element,
+  // a widget's own handler, which says so with preventDefault) is a drop.
+  for (const type of ["dragover", "drop"])
+    window.addEventListener(type, e => {
+      if (e.defaultPrevented) return;
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = "none";
+    });
   // An element with data-wheel-x (a row of tabs) scrolls sideways with the
   // wheel when it overflows.
   document.addEventListener("wheel", e => {

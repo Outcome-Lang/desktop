@@ -1,0 +1,43 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>windows</title></head>
+<body><div id="app"></div>
+<script>
+// What a page of an app, or what is in it, may try: the step the checker's
+// server names (window_checks.ml says what must come of each), and then word
+// that the page is still the window's.
+const S = "http://127.0.0.1:47615";
+const say = (k, v) => fetch(S + "/say?" + k + "=" + encodeURIComponent(v), { mode: "no-cors" });
+const el = (tag, attrs) => document.body.appendChild(Object.assign(document.createElement(tag), attrs));
+const app = facts => olhost.tick({ widget: facts.map(([n, v]) => ["k", 0, n, v]) });
+const steps = {
+  link() { el("a", { href: S + "/other.html" }).click(); },
+  move() { location.href = S + "/other.html"; },
+  form() { el("form", { action: S + "/other.html" }).submit(); },
+  popup() { el("iframe", {}).contentWindow.open(S + "/other.html"); },
+  place() {
+    el("a", { href: "#there" }).click();
+    setTimeout(() => say("place", location.hash), 300);
+  },
+  frame() { el("iframe", { src: S + "/frame.html", onload: () => say("loaded", "frame") }); },
+  reload() {
+    if (window.name === "again") return;
+    window.name = "again";
+    setTimeout(() => location.reload(), 300);
+  },
+  browse() { app([["browse", S + "/first.html"]]); },
+};
+window.addEventListener("load", async () => {
+  const step = await (await fetch(S + "/step")).text();
+  setTimeout(() => {
+    steps[step]();
+    // what the app was told till now, and whether it still hears this page
+    setTimeout(async () => {
+      const told = () => document.querySelector("#app p").textContent;
+      await say("told", told());
+      app([["say", "the app"]]);
+      for (let i = 0; i < 60 && told() !== "the app"; i++) await new Promise(r => setTimeout(r, 50));
+      say("end", told());
+    }, 1500);
+  }, 100);
+});
+</script></body></html>

@@ -951,6 +951,7 @@ let sizes : (int, int * int) Hashtbl.t = Hashtbl.create 8
    Only what a window shows is drawn: see flush_terms and render. *)
 type win = {
   wid : int;
+  key : string; (* what its page's calls carry (page, on_call) *)
   mutable wtitle : string;
   mutable primed : bool; (* its page has what was printed *)
   mutable sent : string;
@@ -1475,11 +1476,16 @@ let replace_all ~sub ~by s =
   done;
   Buffer.contents b
 
-let page () =
+(* A window's page. Its calls to the host carry the window's key, which only
+   this text has: oldesk.js, the script after it, takes it and keeps it to
+   itself. Another document that came to be in the window (or a frame in the
+   page) finds the web view's bindings there, but not the key: see on_call. *)
+let page key =
   let script s = "<script>" ^ replace_all ~sub:"</script" ~by:"<\\/script" s ^ "</script>\n" in
   let inputs = "var OL_INPUTS = [" ^ String.concat "," (List.map (fun (n, _) -> json_string n) (a ()).Olart.inputs) ^ "];" in
   let scripts =
-    script inputs ^ script Assets.oldesk ^ String.concat "" (List.map (fun (_, c) -> script c) !app.Olart.widgets)
+    script (Printf.sprintf "window.__ol_key = \"%s\"; document.currentScript.remove();" key)
+    ^ script inputs ^ script Assets.oldesk ^ String.concat "" (List.map (fun (_, c) -> script c) !app.Olart.widgets)
     ^ script Assets.ol_dom
   in
   let shell = !app.Olart.page in
@@ -1506,7 +1512,7 @@ let open_window wid title =
   List.iter (wv_bind wid)
     [ "__ol_tick"; "__ol_pty_input"; "__ol_pty_resize"; "__ol_pty_snapshot"; "__ol_pty_attach"; "__ol_window"; "__ol_open"; "__ol_term" ];
   Hashtbl.replace windows wid
-    { wid; wtitle = title; primed = false; sent = ""; last_out = None; page_cache = Page_cache.create (); shown = None; hidden = false; stale = false };
+    { wid; key = cli_random_hex (); wtitle = title; primed = false; sent = ""; last_out = None; page_cache = Page_cache.create (); shown = None; hidden = false; stale = false };
   unpaged := wid :: !unpaged
 
 (* the state is written at most every 2 s (and when the app quits): a save is
@@ -1516,10 +1522,7 @@ let tm_compute = ref 0. and tm_save = ref 0. and tm_pages = ref 0. and tm_spawn 
 let page_windows () =
   let ws = List.rev !unpaged in
   unpaged := [];
-  if ws <> [] then begin
-    let html = page () in
-    List.iter (fun wid -> if Hashtbl.mem windows wid then wv_set_html wid html) ws
-  end
+  List.iter (fun wid -> match Hashtbl.find_opt windows wid with Some w -> wv_set_html wid (page w.key) | None -> ()) ws
 
 (* ---------- ticks ---------- *)
 
@@ -2518,6 +2521,18 @@ let of_json (t : C.ty) (j : json) : C.value =
 let app_mtime = ref (try (Unix.stat app_file).Unix.st_mtime with Unix.Unix_error _ -> 0.)
 let reload = ref (fun () -> ())
 
+(* The arguments of a call, when it carries the window's key: ["KEY",...]
+   with the key taken out. The web view gives its bindings to every document
+   the window loads, and to frames in it, so a call without the key is not
+   from the app's page, and is not looked at further. (oldesk.js adds it.) *)
+let keyed (w : win) req =
+  let given = "[\"" ^ w.key ^ "\"" in
+  let n = String.length given and len = String.length req in
+  if w.key = "" || len <= n || not (const_time_eq (String.sub req 0 n) given) then None
+  else if req.[n] = ',' then Some ("[" ^ String.sub req (n + 1) (len - n - 1))
+  else if req.[n] = ']' then Some "[]"
+  else None
+
 (* What is pasted in a terminal is text: its control characters are left out
    (but tab and the line ends), so what was copied cannot press ctrl+c, or end
    the paste itself (ESC [201~) and have the rest of it typed. *)
@@ -2535,8 +2550,19 @@ let pasted s =
   go 0;
   Buffer.contents b
 
+let refused_said = ref false
+
 (* a call from window wid's page *)
-let on_call wid name id req =
+let rec on_call wid name id req =
+  match Option.bind (Hashtbl.find_opt windows wid) (fun w -> keyed w req) with
+  | Some req -> page_call wid name id req
+  | None ->
+      if not !refused_said then begin
+        refused_said := true;
+        prerr_endline ("ol-desktop: a call that is not the app's page's was refused: " ^ name)
+      end
+
+and page_call wid name id req =
   (try
      match (name, parse_json req) with
      | "__ol_tick", JArr (JObj given :: first) -> (
@@ -2821,7 +2847,7 @@ let main () =
        Hashtbl.iter
          (fun _ w ->
            w.primed <- false; w.sent <- ""; w.last_out <- None; w.shown <- None; w.hidden <- false; w.stale <- false;
-           Page_cache.clear w.page_cache; wv_set_html w.wid (page ()))
+           Page_cache.clear w.page_cache; wv_set_html w.wid (page w.key))
          windows);
   Callback.register "ol_wv_call" (fun packed id req ->
       match String.index_opt packed '/' with

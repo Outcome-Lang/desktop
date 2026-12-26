@@ -1887,7 +1887,8 @@ public:
 
     WebKitSettings *settings =
         webkit_web_view_get_settings(WEBKIT_WEB_VIEW(m_webview));
-    webkit_settings_set_javascript_can_access_clipboard(settings, true);
+    // ol-desktop: javascript-can-access-clipboard is left off (upstream turns
+    // it on): with it any page or frame could read the clipboard, unasked.
     if (debug) {
       webkit_settings_set_enable_write_console_messages_to_stdout(settings,
                                                                   true);
@@ -2471,8 +2472,18 @@ private:
           cls, "userContentController:didReceiveScriptMessage:"_sel,
           (IMP)(+[](id self, SEL, id, id msg) {
             auto w = get_associated_webview(self);
-            w->on_message(objc::msg_send<const char *>(
-                objc::msg_send<id>(msg, "body"_sel), "UTF8String"_sel));
+            // ol-desktop: only the window's own page calls the host, not a
+            // frame in it, and only with text (upstream sent UTF8String to
+            // whatever the page had posted).
+            auto frame = objc::msg_send<id>(msg, "frameInfo"_sel);
+            auto body = objc::msg_send<id>(msg, "body"_sel);
+            if (!frame || !objc::msg_send<BOOL>(frame, "isMainFrame"_sel) ||
+                !objc::msg_send<BOOL>(body, "isKindOfClass:"_sel,
+                                      "NSString"_cls)) {
+              return;
+            }
+            w->on_message(
+                objc::msg_send<const char *>(body, "UTF8String"_sel));
           }),
           "v@:@@");
       objc_registerClassPair(cls);
@@ -2665,10 +2676,8 @@ private:
     objc::msg_send<id>(preferences, "setValue:forKey:"_sel, yes_value,
                        "javaScriptCanAccessClipboard"_str);
 
-    // Equivalent Obj-C:
-    // [[config preferences] setValue:@YES forKey:@"DOMPasteAllowed"];
-    objc::msg_send<id>(preferences, "setValue:forKey:"_sel, yes_value,
-                       "DOMPasteAllowed"_str);
+    // ol-desktop: DOMPasteAllowed is left off (upstream turns it on): with it
+    // any page or frame could read the clipboard, unasked.
 
     auto ui_delegate = create_webkit_ui_delegate();
     objc::msg_send<void>(m_webview, "initWithFrame:configuration:"_sel,
@@ -3664,7 +3673,9 @@ public:
     COREWEBVIEW2_PERMISSION_KIND kind;
     args->get_PermissionKind(&kind);
     if (kind == COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ) {
-      args->put_State(COREWEBVIEW2_PERMISSION_STATE_ALLOW);
+      // ol-desktop: no page or frame reads the clipboard unasked (upstream
+      // allows it to all of them); the user's own paste needs no permission.
+      args->put_State(COREWEBVIEW2_PERMISSION_STATE_DENY);
     }
     return S_OK;
   }
@@ -4198,6 +4209,8 @@ private:
     }
     wchar_t userDataFolder[MAX_PATH];
     PathCombineW(userDataFolder, dataPath, currentExeName);
+    // ol-desktop: a folder of their own for the tests (tests/window)
+    GetEnvironmentVariableW(L"OL_DESKTOP_WEB_DATA", userDataFolder, MAX_PATH);
 
     m_com_handler = new webview2_com_handler(
         wnd, cb,

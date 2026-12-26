@@ -57,6 +57,8 @@ extern char **environ;
 #include <objc/runtime.h>
 #endif
 
+#include "page_guard.h"
+
 static const int EV_CLOSED = 6;
 
 // a window the user closed: its id, as text (an id may not fit an int)
@@ -804,6 +806,27 @@ static void mac_menus() {
 
 // ---------- for OCaml ----------
 
+// a web page in the system's browser. A background run (tests) opens none: it
+// says which.
+static void open_in_system(const std::string &url) {
+  if (getenv("OL_DESKTOP_BACKGROUND")) {
+    printf("open_url %s\n", url.c_str());
+    fflush(stdout);
+    return;
+  }
+#ifdef _WIN32
+  ShellExecuteW(nullptr, L"open", wide(url.c_str()).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+#else
+#ifdef __APPLE__
+  const char *argv[] = {"open", url.c_str(), nullptr};
+#else
+  const char *argv[] = {"xdg-open", url.c_str(), nullptr};
+#endif
+  pid_t pid;
+  if (posix_spawnp(&pid, argv[0], nullptr, nullptr, (char *const *)argv, environ) == 0) reap_later(pid);
+#endif
+}
+
 // a new window, with the app's id for it; one opened while the app runs (a
 // window torn off) opens at the mouse. On the main thread; false: it could
 // not be made.
@@ -814,6 +837,10 @@ static bool create_window(intnat wid, bool debug, const std::string &title, bool
 #endif
   webview_t w = webview_create(debug, nullptr);
   if (!w) return false;
+  if (!guard_window(w, open_in_system)) {
+    webview_destroy(w);
+    return false;
+  }
   wins[wid] = w;
   if (!first_wv) first_wv = w;
   webview_set_title(w, title.c_str());
@@ -981,7 +1008,10 @@ extern "C" value ol_wv_navigate(value vwid, value url) {
   intnat wid = Long_val(vwid);
   std::string u = String_val(url);
   later([wid, u] {
-    if (webview_t w = win_of(wid)) webview_navigate(w, u.c_str());
+    if (webview_t w = win_of(wid)) {
+      guard_browser(w);
+      webview_navigate(w, u.c_str());
+    }
   });
   return Val_unit;
 }
@@ -1071,17 +1101,7 @@ extern "C" value ol_clipboard_text(value unit) {
 }
 
 extern "C" value ol_open_url(value url) {
-#ifdef _WIN32
-  ShellExecuteW(nullptr, L"open", wide(String_val(url)).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-#else
-#ifdef __APPLE__
-  const char *argv[] = {"open", String_val(url), nullptr};
-#else
-  const char *argv[] = {"xdg-open", String_val(url), nullptr};
-#endif
-  pid_t pid;
-  if (posix_spawnp(&pid, argv[0], nullptr, nullptr, (char *const *)argv, environ) == 0) reap_later(pid);
-#endif
+  open_in_system(String_val(url));
   return Val_unit;
 }
 
@@ -1167,7 +1187,7 @@ extern "C" value ol_wv_set_html(value vwid, value html) {
   intnat wid = Long_val(vwid);
   std::string h = String_val(html);
   later([wid, h] {
-    if (webview_t w = win_of(wid)) webview_set_html(w, h.c_str());
+    if (webview_t w = win_of(wid)) guard_page(w, h);
   });
   return Val_unit;
 }

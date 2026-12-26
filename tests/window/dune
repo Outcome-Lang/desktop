@@ -1,0 +1,37 @@
+; The host's windows, with the OS's web view (window_checks.ml). Not among the
+; tests `tools/build.sh test` runs, since they need the web view and a session
+; to open windows in (on Windows, on a desktop that is never shown):
+;   OL_DESKTOP=1 tools/build.sh @tests/window/windows
+
+(executable
+ (name window_checks)
+ (libraries unix str threads.posix)
+ (foreign_stubs
+  (language c)
+  (names launch_stubs)))
+
+(rule
+ (targets app.olapp app.build.log)
+ (deps app.ol shell.html (glob_files ../../std/*.ol))
+ (action
+  (with-stdout-to
+   app.build.log
+   (setenv OL_STD ../../std
+    (run %{exe:../../outcome-lang/runtime/bin/ol.exe} build app.ol app.olapp)))))
+
+(rule
+ (targets planted.dll)
+ (enabled_if (= %{os_type} Win32))
+ (deps planted.c)
+ (action (run %{cc} -shared planted.c -o planted.dll)))
+
+(rule
+ (targets planted.dll)
+ (enabled_if (= %{os_type} Unix))
+ (action (with-stdout-to planted.dll (echo ""))))
+
+(rule
+ (alias windows)
+ (enabled_if (= %{env:OL_DESKTOP=0} 1))
+ (deps app.olapp planted.dll)
+ (action (run %{exe:window_checks.exe} %{exe:../../desktop/ol_desktop.exe} app.olapp)))
