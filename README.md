@@ -37,7 +37,7 @@ The first run fetches the pinned commit into `./outcome-lang` (`OUTCOME_LANG=DIR
 - **macOS**: the Xcode command line tools.
 - **Linux**: `libwebkit2gtk-4.1-dev`.
 
-With `WASMTIME_DIR` naming Wasmtime's C API (the release `outcome-lang` pins), `ol-desktop` also runs apps as WebAssembly. The checks of the real windows are apart, since they need the web view: `OL_DESKTOP=1 tools/build.sh @tests/window/windows` (on Windows they run on a desktop that is never shown).
+With `WASMTIME_DIR` naming [Wasmtime's C API](https://github.com/bytecodealliance/wasmtime/releases) (48.0.12 is what CI uses; the pinned `outcome-lang` still names an older one, which has known security problems), `ol-desktop` also runs apps as WebAssembly. The checks of the real windows are apart, since they need the web view: `OL_DESKTOP=1 tools/build.sh @tests/window/windows` (on Windows they run on a desktop that is never shown).
 
 ## Status
 
