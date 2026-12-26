@@ -164,11 +164,20 @@ let big = "9007199254740993" (* 2^53 + 1 *)
 
 let lines_of s = String.split_on_char '\n' s
 let log_lines (r : ran) starts = List.filter (fun l -> String.length l >= String.length starts && String.sub l 0 (String.length starts) = starts) (lines_of r.log)
+let rec remove_tree f =
+  match Unix.lstat f with
+  | { Unix.st_kind = Unix.S_DIR; _ } ->
+    Array.iter (fun g -> remove_tree (Filename.concat f g)) (Sys.readdir f);
+    (try Unix.rmdir f with Unix.Unix_error _ -> ())
+  | _ -> (try Unix.unlink f with Unix.Unix_error _ -> ())
+  | exception Unix.Unix_error _ -> ()
+
 let ends () =
   if !failures > 0 then begin
     Printf.printf "desktop host: %d checks failed (what the runs left is in %s)\n" !failures root;
     exit 1
-  end
+  end;
+  remove_tree root
 
 let page_checks () =
   (* An int beyond 2^53 reaches the page as a BigInt, not as a number rounded
