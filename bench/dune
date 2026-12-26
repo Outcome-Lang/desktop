@@ -1,0 +1,9 @@
+; A desktop app's ticks as ol-desktop runs them, without windows (tbench.ml),
+; with a high-resolution clock:
+;   tools/build.sh bench/tbench.exe
+(executable
+ (name tbench)
+ (modules tbench)
+ (foreign_stubs (language c) (names tbench_clock))
+ (ocamlopt_flags (:standard -O3))
+ (libraries ollang olc olart ol_desktop_engine unix))

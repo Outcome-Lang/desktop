@@ -19,6 +19,9 @@ permissions:
 
 env:
   WASMTIME_VERSION: "48.0.12"
+  # The host is built only with this set. Set for every step: a build without it
+  # removes the host that an earlier step made.
+  OL_DESKTOP: "1"
 
 jobs:
   build:
@@ -106,16 +109,12 @@ jobs:
 
       - name: the windows (Windows)
         if: runner.os == 'Windows'
-        env:
-          OL_DESKTOP: "1"
         run: tools/build.sh @tests/window/windows
 
       # Not required yet: these checks have only been run on Windows.
       - name: the windows (Linux, macOS)
         if: runner.os != 'Windows'
         continue-on-error: true
-        env:
-          OL_DESKTOP: "1"
         run: |
           run=""
           if [ "$RUNNER_OS" = Linux ]; then run="xvfb-run -a"; fi
