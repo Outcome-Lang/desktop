@@ -23,7 +23,7 @@ The core [`outcome-lang`](https://github.com/outcome-lang/outcome-lang) reposito
 
 ## Building
 
-This repository builds against one commit of `outcome-lang`, named in [`outcome-lang.pin`](outcome-lang.pin): its libraries, its compiler (`ol`) and its standard modules come from there. **It does not build against newer `outcome-lang` commits**: they no longer have what the host needs (`Olart.decode_app`, the page renderer `ol-dom.js`, and `ol build` for desktop apps). Build an app with the `ol` this repository builds, not a newer one.
+This repository builds against one commit of `outcome-lang`, named in [`outcome-lang.pin`](outcome-lang.pin): its libraries, its compiler (`ol`) and its standard modules come from there. **It does not build against `outcome-lang`'s `main`**, which no longer has what the host needs (`Olart.decode_app`, the page renderer `ol-dom.js`, and `ol build` for desktop apps): the pinned commit is on the branch `desktop-base`, which is `main` plus those. Build an app with the `ol` this repository builds, not a newer one.
 
 ```sh
 opam install dune zarith sqlite3 digestif    # OCaml 5
@@ -37,7 +37,7 @@ The first run fetches the pinned commit into `./outcome-lang` (`OUTCOME_LANG=DIR
 - **macOS**: the Xcode command line tools.
 - **Linux**: `libwebkit2gtk-4.1-dev`.
 
-With `WASMTIME_DIR` naming [Wasmtime's C API](https://github.com/bytecodealliance/wasmtime/releases) (48.0.12 is what CI uses; the pinned `outcome-lang` still names an older one, which has known security problems), `ol-desktop` also runs apps as WebAssembly. The checks of the real windows are apart, since they need the web view: `OL_DESKTOP=1 tools/build.sh @tests/window/windows` (on Windows they run on a desktop that is never shown).
+With `WASMTIME_DIR` naming [Wasmtime's C API](https://github.com/bytecodealliance/wasmtime/releases) (48.0.12, which CI uses too), `ol-desktop` also runs apps as WebAssembly. The checks of the real windows are apart, since they need the web view: `OL_DESKTOP=1 tools/build.sh @tests/window/windows` (on Windows they run on a desktop that is never shown).
 
 ## Status
 
