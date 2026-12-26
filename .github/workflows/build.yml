@@ -1,0 +1,145 @@
+# Builds ol-desktop against the pinned outcome-lang (outcome-lang.pin) and runs
+# the tests, on Linux, Windows and macOS. The macOS build is kept: linked with
+# the pinned Wasmtime C API and bundled with GMP so it runs without Homebrew.
+# An app (.olapp) is the same file on every OS; packaged with this host it is a
+# program of its own (ol-desktop APP.olapp --package OUT).
+#
+# While outcome-lang is private, the secret OUTCOME_LANG_BUILD_KEY holds a
+# deploy key that may read it; without the secret it is fetched as anyone can.
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  WASMTIME_VERSION: "37.0.3"
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # (the sources go to a Windows compiler and a POSIX shell alike: LF)
+      - run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: the pinned outcome-lang
+        id: pin
+        run: |
+          echo "commit=$(sed -n 's/^commit=//p' outcome-lang.pin)" >> "$GITHUB_OUTPUT"
+          echo "repository=$(sed -n 's#^repository=https://github.com/\(.*\)\.git$#\1#p' outcome-lang.pin)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          repository: ${{ steps.pin.outputs.repository }}
+          ref: ${{ steps.pin.outputs.commit }}
+          ssh-key: ${{ secrets.OUTCOME_LANG_BUILD_KEY }}
+          persist-credentials: false
+          path: .outcome-lang-clone
+
+      - name: take what is needed of it
+        run: |
+          OUTCOME_LANG=.outcome-lang-clone tools/outcome-lang.sh
+          rm -rf .outcome-lang-clone
+
+      - name: the system's libraries (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libgmp-dev libsqlite3-dev pkg-config xvfb
+
+      - name: the system's libraries (macOS)
+        if: runner.os == 'macOS'
+        run: brew install gmp pkg-config
+
+      # (not pinned to a commit yet: v3 is a moving tag)
+      - uses: ocaml/setup-ocaml@v3
+        with:
+          ocaml-compiler: "5.3"
+
+      - run: opam install -y dune zarith sqlite3 digestif
+
+      - name: Wasmtime's C API (Linux, macOS)
+        if: runner.os != 'Windows'
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then
+            os=aarch64-macos sum=e4fc9dae876f6824d82d6466b2deba5ca5c258ad5e362a6a2398afa1cf6b1ebc
+          else
+            os=x86_64-linux sum=06ec412929b84c41671e89bc88745936367c8f87cc95266a43aed930ba1cf7e5
+          fi
+          release="wasmtime-v$WASMTIME_VERSION-$os-c-api"
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o wasmtime.tar.xz "https://github.com/bytecodealliance/wasmtime/releases/download/v$WASMTIME_VERSION/$release.tar.xz"
+          echo "$sum  wasmtime.tar.xz" | shasum -a 256 -c -
+          tar -xJf wasmtime.tar.xz "$release/include" "$release/lib/libwasmtime.a" "$release/LICENSE"
+          echo "$WASMTIME_VERSION" > "$release/VERSION"
+          echo "WASMTIME_DIR=$RUNNER_TEMP/$release" >> "$GITHUB_ENV"
+
+      - name: build
+        run: tools/build.sh
+
+      - name: tests
+        run: tools/build.sh test --force
+
+      - name: the page's scripts
+        run: node --test tests/*.test.cjs
+
+      # the natives round trip (terminals, commands, the event queue, tickets,
+      # the environment, the command line), without a window
+      - name: self-test
+        run: opam exec -- ./_build/default/desktop/ol_desktop.exe --selftest
+
+      - name: the windows (Windows)
+        if: runner.os == 'Windows'
+        env:
+          OL_DESKTOP: "1"
+        run: tools/build.sh @tests/window/windows
+
+      # Not required yet: these checks have only been run on Windows.
+      - name: the windows (Linux, macOS)
+        if: runner.os != 'Windows'
+        continue-on-error: true
+        env:
+          OL_DESKTOP: "1"
+        run: |
+          run=""
+          if [ "$RUNNER_OS" = Linux ]; then run="xvfb-run -a"; fi
+          $run tools/build.sh @tests/window/windows
+
+      - name: package (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          mkdir -p out
+          cp _build/default/desktop/ol_desktop.exe out/ol-desktop
+          chmod +w out/ol-desktop
+          gmp=$(otool -L out/ol-desktop | awk '/libgmp/ {print $1}')
+          echo "links $gmp"
+          cp "$(realpath "$gmp")" out/libgmp.10.dylib
+          chmod +w out/libgmp.10.dylib
+          install_name_tool -id @executable_path/libgmp.10.dylib out/libgmp.10.dylib
+          install_name_tool -change "$gmp" @executable_path/libgmp.10.dylib out/ol-desktop
+          codesign --force -s - out/libgmp.10.dylib
+          codesign --force -s - out/ol-desktop
+          otool -L out/ol-desktop
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: runner.os == 'macOS'
+        with:
+          name: ol-desktop-macos-arm64
+          path: out/
