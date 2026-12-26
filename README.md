@@ -16,13 +16,32 @@ The core [`outcome-lang`](https://github.com/outcome-lang/outcome-lang) reposito
 | `std/` | `desktop.ol`, `term.ol`, `highlight.ol` |
 | `examples/desktop/` | Desktop notes application example |
 | `fuzz/` | Desktop event sequence fuzzer (`fuzz.ml`) |
-| `tests/` | Desktop page cache, Wasm bundle, terminal conformance (`term_conf/`), transient state, and fuzz checks |
+| `tests/` | Desktop page cache, Wasm bundle, terminal conformance (`term_conf/`), transient state, and fuzz checks; the host without windows (`host/`), and its windows (`window/`) |
+| `outcome-lang.pin`, `tools/` | The `outcome-lang` commit this builds against, and the scripts that fetch it and build |
 | `bench/` | Terminal/desktop benchmark drivers (`tbench`, `termbench`, `termdraw`) |
 | `docs/desktop.md` | Desktop packaging and architecture guide |
 
+## Building
+
+This repository builds against one commit of `outcome-lang`, named in [`outcome-lang.pin`](outcome-lang.pin): its libraries, its compiler (`ol`) and its standard modules come from there. **It does not build against newer `outcome-lang` commits**: they no longer have what the host needs (`Olart.decode_app`, the page renderer `ol-dom.js`, and `ol build` for desktop apps). Build an app with the `ol` this repository builds, not a newer one.
+
+```sh
+opam install dune zarith sqlite3 digestif    # OCaml 5
+tools/build.sh                               # ol-desktop, ol-wasm and ol
+tools/build.sh test                          # the tests; no window opens, no web view needed
+```
+
+The first run fetches the pinned commit into `./outcome-lang` (`OUTCOME_LANG=DIR` takes it from a clone in `DIR` instead). The host also needs a C++ compiler and the system's web view:
+
+- **Windows**: opam's mingw-w64 toolchain, in Git Bash; WebView2 comes with Windows. The WebView2 header is in `desktop/vendor`.
+- **macOS**: the Xcode command line tools.
+- **Linux**: `libwebkit2gtk-4.1-dev`.
+
+With `WASMTIME_DIR` naming Wasmtime's C API (the release `outcome-lang` pins), `ol-desktop` also runs apps as WebAssembly. The checks of the real windows are apart, since they need the web view: `OL_DESKTOP=1 tools/build.sh @tests/window/windows` (on Windows they run on a desktop that is never shown).
+
 ## Status
 
-Extracted verbatim from `outcome-lang@cc5247a`. Requires the core `outcome-lang` OCaml libraries (`oc_core`, `olart`, `olcodec`, `ollang`, `girwasm`, `wasmrt`) to build; wire this repository against an `outcome-lang` checkout or opam package when continuing desktop development.
+Extracted from `outcome-lang@cc5247a`, and developed here since.
 
 ## License
 

@@ -1,4 +1,4 @@
-// std/desktop.ol: what the desktop host gives an app (runtime/desktop).
+// std/desktop.ol: what the desktop host gives an app (ol-desktop).
 //
 //   desktop "name" page "shell.html" icon "icon.png".   (the icon optional: a
 //                                                        PNG, 256 px square)
@@ -36,6 +36,8 @@
 //   pty_notify(rid, id, title, body) it asked for a notification (OSC 9, OSC 777)
 //   pty_progress(rid, id, phase, pct) it reported progress (OSC 9;4: phase 0
 //                                    none, 1 running, 2 error, 3 busy, 4 paused)
+// (of notifications, progress and states a process has 20 at once, and 10 a
+// second after that, each; past it the latest waits, and the others are left out)
 //
 // Commands run to completion, without a terminal (git status, a build):
 //   exec(rid, id, cmd, cwd)          run cmd (as a pty's command is run) in cwd;
@@ -84,7 +86,9 @@
 //   file_read(rid, id, code, text)   its text (code 0), or why not: 1 could not
 //                                    be read, 2 bigger than 4 MB, 3 not UTF-8
 //   write_text(rid, id, path, text)  write a file (all of it, at once: a new file
-//                                    beside it, renamed over it)
+//                                    beside it, renamed over it; it keeps the
+//                                    file's permissions, and of a link writes
+//                                    the file it leads to)
 //   text_written(rid, id, code, msg) done: 0, or 1 and why not
 //
 // Choosing a folder, with the OS's own dialog:
