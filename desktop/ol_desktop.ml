@@ -1135,8 +1135,55 @@ let exec ?(input = "") ?(to_page = false) ?(batch = false) id cmd cwd =
       if to_page then Queue.add ("piped", [ vint id; vint (-1) ]) pending
       else Queue.add ((if batch then "exec_batch_done" else "exec_done"), [ vint id; vint (-1); vstr m ]) pending
 
+(* What a program asks of the app by what it prints (progress, a notification,
+   a status) is a tick of the app each, and a program can print thousands of
+   them a second. So each kind has an allowance for each process: twenty at
+   once, then ten a second. Beyond it the latest one waits its turn, since it
+   says how things are now (a status: the latest for each record, 32 at
+   most), and those before it are left out. *)
+type asks = { mutable left : float; mutable since : float; mutable waiting : (string * C.value list) list (* oldest first *) }
+
+let asks : (int * string, asks) Hashtbl.t = Hashtbl.create 8
+
+let allowed (a : asks) =
+  let t = now () in
+  a.left <- Float.min 20. (a.left +. (Float.max 0. (t -. a.since) *. 10.));
+  a.since <- t;
+  a.left >= 1. && (a.left <- a.left -. 1.; true)
+
+let ask ?(record = "") id name vs =
+  let a =
+    match Hashtbl.find_opt asks (id, name) with
+    | Some a -> a
+    | None ->
+        let a = { left = 20.; since = now (); waiting = [] } in
+        Hashtbl.replace asks (id, name) a;
+        a
+  in
+  if a.waiting = [] && allowed a then Queue.add (name, vs) pending
+  else begin
+    let l = List.filter (fun (r, _) -> r <> record) a.waiting @ [ (record, vs) ] in
+    a.waiting <- (if List.length l > 32 then List.tl l else l)
+  end
+
+(* those whose turn has come; all of a process's when it ends *)
+let flush_asks ?ended () =
+  Hashtbl.iter
+    (fun (id, name) a ->
+      let rec go () =
+        match a.waiting with
+        | (_, vs) :: rest when ended = Some id || allowed a ->
+            a.waiting <- rest;
+            Queue.add (name, vs) pending;
+            go ()
+        | _ -> ()
+      in
+      go ())
+    asks
+
 let kill (p : proc) =
   Hashtbl.remove procs p.id;
+  List.iter (fun name -> Hashtbl.remove asks (p.id, name)) [ "pty_progress"; "pty_notify"; "pty_status" ];
   if p.alive then begin
     Hashtbl.add dying p.h ();
     pty_kill p.h
@@ -1176,13 +1223,13 @@ let osc_done (p : proc) =
   | "0" | "2" -> p.title_pending <- Some rest
   | "9" when String.length rest >= 2 && String.sub rest 0 2 = "4;" -> (
       match String.split_on_char ';' rest with
-      | _ :: st :: pct :: _ -> Queue.add ("pty_progress", [ vint p.id; vint (int_or 0 st); vint (int_or 0 pct) ]) pending
-      | [ _; st ] -> Queue.add ("pty_progress", [ vint p.id; vint (int_or 0 st); vint 0 ]) pending
+      | _ :: st :: pct :: _ -> ask p.id "pty_progress" [ vint p.id; vint (int_or 0 st); vint (int_or 0 pct) ]
+      | [ _; st ] -> ask p.id "pty_progress" [ vint p.id; vint (int_or 0 st); vint 0 ]
       | _ -> ())
-  | "9" -> Queue.add ("pty_notify", [ vint p.id; vstr ""; vstr rest ]) pending
+  | "9" -> ask p.id "pty_notify" [ vint p.id; vstr ""; vstr rest ]
   | "777" -> (
       match String.split_on_char ';' rest with
-      | "notify" :: title :: body -> Queue.add ("pty_notify", [ vint p.id; vstr title; vstr (String.concat ";" body) ]) pending
+      | "notify" :: title :: body -> ask p.id "pty_notify" [ vint p.id; vstr title; vstr (String.concat ";" body) ]
       | _ -> ())
   | _ -> ()
 
@@ -1217,7 +1264,8 @@ let scan (p : proc) (bytes : string) =
     Queue.add ("pty_output", [ vint p.id ]) pending
   end
 
-(* titles change often (spinners): at most one a second per process, the latest *)
+(* titles change often (spinners): at most one a second per process, the
+   latest; and what else the processes ask for, in its turn *)
 let flush_titles () =
   let t = now () in
   Hashtbl.iter
@@ -1231,7 +1279,8 @@ let flush_titles () =
             Queue.add ("pty_title", [ vint p.id; vstr title ]) pending
           end
       | _ -> ())
-    procs
+    procs;
+  flush_asks ()
 
 (* a web page in the system's browser: only http and https *)
 (* reveal(rid, path): an absolute path that exists, without control characters *)
@@ -1854,8 +1903,13 @@ let tick ?viewer (given : (string * C.value list) list) =
 type vterm = {
   mutable ist : Desktop_engine.t;
   mutable trid : int;
-  tbuf : Buffer.t;
-  mutable tail : string;
+  tbuf : Buffer.t;         (* what came for it, *)
+  mutable rest : string;   (* after what is left, from [at], of what came before that *)
+  mutable at : int;
+  mutable ready : bool;    (* there is a whole character of it to draw *)
+  mutable fed : int;       (* when it last had a turn (flush_terms) *)
+  mutable behind : int;    (* how much was left when the process was last told (pty_behind) *)
+  mutable at_end : (proc * int) option; (* it ended, with this code: the app hears of it once all it printed is drawn *)
   mutable drawn : string;
   mutable dirty : bool;
 }
@@ -1956,17 +2010,18 @@ let () =
 
 let term_declared name = match !app.Olart.terminal with Some tp -> List.mem_assoc name tp.Olart.inputs | None -> false
 
-(* one tick of a terminal's program; what it sends goes to its process *)
-let term_tick id (t : vterm) (given : (string * C.value list) list) =
+(* one tick of a terminal's program; what it sends goes to its process. False
+   when it ran out of fuel, and so did nothing. *)
+let term_try id (t : vterm) (given : (string * C.value list) list) =
   t.trid <- t.trid + 1;
   let r = vint t.trid in
   let facts = List.filter_map (fun (n, vs) -> if term_declared n then Some (fact n (r :: vs)) else None) given in
   let tp = Option.get !app.Olart.terminal in
   match Olart.input_error tp.Olart.input_contracts tp.Olart.input_keys facts with
-  | Some error -> prerr_endline ("terminal tick refused: " ^ error)
+  | Some error -> prerr_endline ("terminal tick refused: " ^ error); true
   | None ->
   match Desktop_engine.tick t.ist facts with
-  | None -> prerr_endline "a terminal's tick did not reach a fixpoint within the fuel bound (rolled back)"
+  | None -> false
   | Some (((i, _), _), out) ->
       if i.Desktop_engine.ist_db != t.ist.Desktop_engine.ist_db then t.dirty <- true;
       t.ist <- i;
@@ -1984,23 +2039,40 @@ let term_tick id (t : vterm) (given : (string * C.value list) list) =
              end
            end;
            List.iter
-             (function [ _; st; pct ] -> Queue.add ("pty_progress", [ vint id; st; pct ]) pending | _ -> ())
+             (function [ _; st; pct ] -> ask id "pty_progress" [ vint id; st; pct ] | _ -> ())
              (rows_of out "progress");
            List.iter
-             (function [ _; title; body ] -> Queue.add ("pty_notify", [ vint id; title; body ]) pending | _ -> ())
+             (function [ _; title; body ] -> ask id "pty_notify" [ vint id; title; body ] | _ -> ())
              (rows_of out "notify");
            List.iter
              (function
                | [ _; C.VStr st; C.VStr kind; C.VStr msg; C.VStr record ] ->
-                   Queue.add ("pty_status", [ vint id; vstr st; vstr kind; vstr msg; vstr record ]) pending
+                   ask ~record id "pty_status" [ vint id; vstr st; vstr kind; vstr msg; vstr record ]
                | _ -> ())
              (rows_of out "status")
        | None -> ());
       let bytes = List.filter_map (function [ _; C.VStr b ] -> Some b | _ -> None) (rows_of out "send" @ rows_of out "reply") in
-      if bytes <> [] && not !restoring_term then
+      (if bytes <> [] && not !restoring_term then
         match Hashtbl.find_opt procs id with
         | Some p when p.alive -> pty_write p.h (String.concat "" bytes)
-        | _ -> ()
+        | _ -> ());
+      true
+
+let term_out_of_fuel = "a terminal's tick did not reach a fixpoint within the fuel bound (rolled back)"
+let term_tick id t given = if not (term_try id t given) then prerr_endline term_out_of_fuel
+
+(* Text the process printed. A tick has only so much fuel, and how much a
+   text needs depends on what it says: one that is too much is given in
+   halves, so what is left out in the end is at most a few characters. *)
+let rec term_data id t s =
+  if s <> "" && not (term_try id t [ ("data", [ vstr s ]) ]) then begin
+    let half = utf8_cut (String.sub s 0 (String.length s / 2)) in
+    if half = 0 then prerr_endline term_out_of_fuel
+    else begin
+      term_data id t (String.sub s 0 half);
+      term_data id t (String.sub s half (String.length s - half))
+    end
+  end
 
 let vterm id =
   match Hashtbl.find_opt vterms id with
@@ -2012,7 +2084,8 @@ let vterm id =
           let saved = load_term tp id in
           let db = match saved with Some db -> db | None -> C.add_facts tp.Olart.init [] in
           let t =
-            { ist = Desktop_engine.create term_fuel tp.Olart.prog db; trid = 0; tbuf = Buffer.create 4096; tail = ""; drawn = ""; dirty = true }
+            { ist = Desktop_engine.create term_fuel tp.Olart.prog db; trid = 0; tbuf = Buffer.create 4096; rest = ""; at = 0; ready = false; fed = 0; behind = 0;
+              at_end = None; drawn = ""; dirty = true }
           in
           Hashtbl.replace vterms id t;
           (* what it showed before goes to its scrollback: the new process starts on a clear screen;
@@ -2042,7 +2115,7 @@ let vterm id =
                    if s <> "" then begin
                      let piece = if String.length s <= 16384 then s else String.sub s 0 (utf8_cut (String.sub s 0 16384)) in
                      let piece = if piece = "" then s else piece in
-                     term_tick id t [ ("data", [ vstr piece ]) ];
+                     term_data id t piece;
                      feed (String.sub s (String.length piece) (String.length s - String.length piece))
                    end
                  in
@@ -2054,7 +2127,7 @@ let vterm id =
 
 let term_feed id data =
   match vterm id with
-  | Some t -> Buffer.add_string t.tbuf data
+  | Some t -> Buffer.add_string t.tbuf data; t.ready <- true
   | None -> ()
 
 (* a terminal's page, as JSON for olhost._term *)
@@ -2102,22 +2175,83 @@ let term_shown id =
       acc || (w.primed && ((not w.hidden) || always_drawn) && match w.shown with None -> false | Some ids -> List.mem id ids))
     windows false
 
-(* what came for each terminal since the last wake, a tick each; then the page
+(* The next piece of what came for a terminal, cut where a character ends
+   ("": there is no whole character). A tick of a terminal costs 10 ms or so
+   however little it is given, once the terminal has its 5,000 lines of
+   scrollback, and 1 ms more for each kilobyte, or each 8 lines: smaller
+   pieces would take longer in all, larger ones longer at once. *)
+let piece_bytes = 16384 and piece_lines = 400
+
+let term_piece (t : vterm) =
+  if String.length t.rest - t.at < piece_bytes && Buffer.length t.tbuf > 0 then begin
+    t.rest <- String.sub t.rest t.at (String.length t.rest - t.at) ^ Buffer.contents t.tbuf;
+    t.at <- 0;
+    Buffer.clear t.tbuf
+  end;
+  let most = min piece_bytes (String.length t.rest - t.at) in
+  let rec upto i lines =
+    if i >= most || lines = 0 then i else upto (i + 1) (if t.rest.[t.at + i] = '\n' then lines - 1 else lines)
+  in
+  let s = String.sub t.rest t.at (upto 0 piece_lines) in
+  let cut = utf8_cut s in
+  t.at <- t.at + cut;
+  t.ready <- cut > 0 && (t.at < String.length t.rest || Buffer.length t.tbuf > 0);
+  String.sub s 0 cut
+
+let turns = ref 0
+
+(* What came for the terminals, a piece at a time, the one that has waited
+   longest first, for 40 ms or so: a program can print faster than a terminal
+   is drawn, and the windows, and the other terminals, are not to wait for
+   all of it. What is left waits for a wake that this asks for, and its
+   process for the host (pty_behind). True when nothing is left. *)
+let feed_terms ~budget =
+  let t0 = now () in
+  let next () =
+    Hashtbl.fold
+      (fun id t best ->
+        match best with
+        | Some (_, b) when b.fed <= t.fed -> best
+        | _ -> if t.ready then Some (id, t) else best)
+      vterms None
+  in
+  let rec go () =
+    match next () with
+    | None -> true
+    | Some (id, t) ->
+        incr turns;
+        t.fed <- !turns;
+        term_data id t (term_piece t);
+        if now () -. t0 < budget then go () else next () = None
+  in
+  let all = go () in
+  Hashtbl.iter
+    (fun id t ->
+      let left = if t.ready then String.length t.rest - t.at + Buffer.length t.tbuf else 0 in
+      (match Hashtbl.find_opt procs id with
+       | Some p when p.alive && left <> t.behind -> t.behind <- left; pty_behind p.h left
+       | _ -> ());
+      match t.at_end with
+      | Some (p, code) when not t.ready ->
+          t.at_end <- None;
+          (* (not one whose tab runs another process by now) *)
+          (match Hashtbl.find_opt procs id with
+           | Some q when q == p -> flush_asks ~ended:id (); Queue.add ("pty_exit", [ vint id; vint code ]) pending
+           | _ -> ())
+      | _ -> ())
+    vterms;
+  all
+
+(* what came for each terminal since the last wake (feed_terms); then the page
    of each one that changed and that a window shows, to every window. One
    that no window shows stays dirty: it is drawn when it comes to show (a
    draw is a tick of its program and a page sent, and a process that prints
    all the time would cost both all the time, unseen). *)
-let flush_terms () =
+let flush_terms ?(budget = 0.04) () =
   let t0 = now () and drew = ref 0 in
+  let all = feed_terms ~budget in
   Hashtbl.iter
     (fun id (t : vterm) ->
-      if Buffer.length t.tbuf > 0 then begin
-        let s = t.tail ^ Buffer.contents t.tbuf in
-        Buffer.clear t.tbuf;
-        let cut = utf8_cut s in
-        t.tail <- String.sub s cut (String.length s - cut);
-        if cut > 0 then term_tick id t [ ("data", [ vstr (String.sub s 0 cut) ]) ]
-      end;
       let page = if t.dirty && term_shown id then (t.dirty <- false; incr drew; term_page t) else "" in
       if page <> "" && page <> t.drawn then begin
         if trace && t.drawn = "" then
@@ -2135,7 +2269,9 @@ let flush_terms () =
       end)
     vterms;
   if trace && !drew > 0 then
-    Printf.printf "drew %d of %d terminals: %.1f ms\n%!" !drew (Hashtbl.length vterms) ((now () -. t0) *. 1000.)
+    Printf.printf "drew %d of %d terminals: %.1f ms\n%!" !drew (Hashtbl.length vterms) ((now () -. t0) *. 1000.);
+  (* the rest, and what the programs asked for, after the windows' own events *)
+  if not (all && Queue.is_empty pending) then wake_again ()
 
 let () = prime_terms := fun w -> Hashtbl.iter (fun id (t : vterm) -> if t.drawn <> "" then wv_eval w.wid (term_js id t.drawn)) vterms
 
@@ -2238,7 +2374,7 @@ and drain () =
       Printf.printf "[%d ms] what %d processes printed since the start: the terminals shown first (%d pieces of %d)\n%!" (since boot_time)
         (List.length (List.sort_uniq compare (List.map (fun (_, h, _, _) -> h) kept))) (List.length first) (List.length kept);
     List.iter handle_event first;
-    if first <> [] then flush_terms ();
+    if first <> [] then flush_terms ~budget:0.5 ();
     List.iter handle_event rest
   end;
   List.iter
@@ -2278,7 +2414,10 @@ and handle_event (kind, h, code, data) =
         | Some p ->
             Hashtbl.remove by_handle h;
             p.alive <- false;
-            if current p then Queue.add ("pty_exit", [ vint p.id; vint code ]) pending
+            if current p then (
+              match Hashtbl.find_opt vterms p.id with
+              | Some t when t.ready -> t.at_end <- Some (p, code)
+              | _ -> flush_asks ~ended:p.id (); Queue.add ("pty_exit", [ vint p.id; vint code ]) pending)
             else Queue.add ("pty_stopped", [ vint p.id ]) pending
         | None -> ()
       end
@@ -2330,6 +2469,23 @@ let of_json (t : C.ty) (j : json) : C.value =
 let app_mtime = ref (try (Unix.stat app_file).Unix.st_mtime with Unix.Unix_error _ -> 0.)
 let reload = ref (fun () -> ())
 
+(* What is pasted in a terminal is text: its control characters are left out
+   (but tab and the line ends), so what was copied cannot press ctrl+c, or end
+   the paste itself (ESC [201~) and have the rest of it typed. *)
+let pasted s =
+  let n = String.length s in
+  let b = Buffer.create n in
+  let rec go i =
+    if i < n then
+      match s.[i] with
+      | '\t' | '\n' | '\r' -> Buffer.add_char b s.[i]; go (i + 1)
+      | '\000' .. '\031' | '\127' -> go (i + 1)
+      | '\xC2' when i + 1 < n && s.[i + 1] >= '\x80' && s.[i + 1] <= '\x9F' -> go (i + 2)
+      | c -> Buffer.add_char b c; go (i + 1)
+  in
+  go 0;
+  Buffer.contents b
+
 (* a call from window wid's page *)
 let on_call wid name id req =
   (try
@@ -2379,10 +2535,10 @@ let on_call wid name id req =
      (* a terminal's element: a key, a paste, focus, or its size in cells *)
      | "__ol_term", JArr [ JNum id; JStr "key"; JStr key; JNum mods; JStr text ] ->
          term_event (int_of_float id) [ ("key", [ vstr key; vint (int_of_float mods); vstr text ]) ]
-     | "__ol_term", JArr [ JNum id; JStr "paste"; JStr text ] -> term_event (int_of_float id) [ ("paste", [ vstr text ]) ]
+     | "__ol_term", JArr [ JNum id; JStr "paste"; JStr text ] -> term_event (int_of_float id) [ ("paste", [ vstr (pasted text) ]) ]
      (* a paste key in a terminal: the system's clipboard, read here *)
      | "__ol_term", JArr [ JNum id; JStr "paste_clipboard" ] -> (
-         match clipboard_text () with "" -> () | t -> term_event (int_of_float id) [ ("paste", [ vstr t ]) ])
+         match clipboard_text () with "" -> () | t -> term_event (int_of_float id) [ ("paste", [ vstr (pasted t) ]) ])
      | "__ol_term", JArr [ JNum id; JStr "wheel"; JNum lines; JNum col; JNum row ] ->
          term_event (int_of_float id) [ ("wheel", [ vint (int_of_float lines); vint (int_of_float col); vint (int_of_float row) ]) ]
      | "__ol_term", JArr [ JNum id; JStr "focus"; JBool on ] -> term_event (int_of_float id) [ ("focus", [ C.VBool on ]) ]
@@ -2627,7 +2783,7 @@ let main () =
   started := true;
   wv_run ();
   (* Include the last bytes already buffered before the window closed. *)
-  flush_terms ();
+  flush_terms ~budget:1. ();
   save_state ();
   save_scrollback ();
   save_terms ();
