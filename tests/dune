@@ -1,0 +1,31 @@
+; The tests of this repository. `tools/build.sh test` runs them all, on every
+; OS: none opens a window. They read the standard modules in ../std.
+
+(test
+ (name desktop_page_cache)
+ (modules desktop_page_cache)
+ (libraries oc_core ol_page_cache zarith))
+
+; std/term.ol against xterm.js: the screens it ends with, case by case, as
+; the goldens in term_conf/cases say (term_conf/xterm_dump.js made them)
+(test
+ (name term_conform)
+ (modules term_conform)
+ (deps (source_tree term_conf) (glob_files ../std/*.ol))
+ (libraries oc_core ollang olc str))
+
+(tests
+ (names term_wheel_checks term_status_checks fuzz_checks transient_checks)
+ (modules term_wheel_checks term_status_checks fuzz_checks transient_checks)
+ (deps (glob_files ../std/*.ol))
+ (libraries oc_core zarith unix ollang olc digestif.c))
+
+(executable
+ (name desktop_wasm_support)
+ (modules desktop_wasm_support)
+ (libraries oc_core olart girwasm wasmrt))
+
+(test
+ (name desktop_wasm_checks)
+ (modules desktop_wasm_checks)
+ (libraries oc_core ollang ol_desktop_engine wasmrt unix))

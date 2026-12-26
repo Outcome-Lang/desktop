@@ -2,7 +2,7 @@
    what the app shows but must not leave on the disk (decrypted messages, say)
    lives only while it runs. The compiler lists the relations, the compiled app
    carries the list (and an app compiled before there was one still loads), and
-   the host (runtime/desktop/ol_desktop.ml) leaves them out of every save and
+   the host (desktop/ol_desktop.ml) leaves them out of every save and
    never reads them from a saved state. A transient relation outside a desktop
    app, or one that is not state, or one a migration reads, is a compile error. *)
 

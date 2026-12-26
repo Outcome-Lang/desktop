@@ -1,0 +1,3 @@
+; The standard modules an app is compiled with: the pinned outcome-lang's, and
+; desktop.ol, term.ol and highlight.ol, which are this repository's.
+(copy_files ../outcome-lang/std/{codestyles,headless,json,lists,money,ratelimit,text,ws}.ol)

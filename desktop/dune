@@ -1,12 +1,12 @@
 ; ol-desktop, the native host of desktop apps (ol_desktop.ml). Not part of the
 ; default build: it needs a C++ compiler and the OS's web view (WebView2 on
 ; Windows, WebKit on macOS, WebKitGTK 4.1 on Linux). Build it with
-;   OL_DESKTOP=1 dune build desktop/ol_desktop.exe
+;   tools/build.sh
 
 (executable
  (name ol_desktop)
  (public_name ol-desktop)
- (package outcome-lang)
+ (package outcome-lang-desktop)
  (enabled_if (= %{env:OL_DESKTOP=0} 1))
  (modules ol_desktop assets)
  (libraries oc_core olart ol_shim ol_page_cache ol_desktop_engine zarith unix threads.posix)
@@ -31,7 +31,7 @@
 
 (install
  (section bin)
- (package outcome-lang)
+ (package outcome-lang-desktop)
  (files (ol_wasm.exe as ol-wasm)))
 
 (library
@@ -79,7 +79,7 @@
 ; the page's scripts, built in: the host's bridge and the renderer
 (rule
  (targets assets.ml)
- (deps oldesk.js ../web/ol-dom.js)
+ (deps oldesk.js ../outcome-lang/runtime/web/ol-dom.js)
  (action
   (with-stdout-to
    assets.ml
@@ -87,5 +87,5 @@
     (echo "let oldesk = {ol_js|")
     (cat oldesk.js)
     (echo "|ol_js}\nlet ol_dom = {ol_js|")
-    (cat ../web/ol-dom.js)
+    (cat ../outcome-lang/runtime/web/ol-dom.js)
     (echo "|ol_js}\n")))))
