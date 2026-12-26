@@ -135,9 +135,16 @@ let parse_json (s : string) : json =
   let lit w v = if !i + String.length w <= n && String.sub s !i (String.length w) = w then (i := !i + String.length w; v) else raise Bad_json in
   let hex4 () =
     if !i + 4 > n then raise Bad_json;
-    let v = int_of_string ("0x" ^ String.sub s !i 4) in
+    let h = String.sub s !i 4 in
+    if not (String.for_all (function '0' .. '9' | 'a' .. 'f' | 'A' .. 'F' -> true | _ -> false) h) then raise Bad_json;
     i := !i + 4;
-    v
+    int_of_string ("0x" ^ h)
+  in
+  (* a surrogate without its pair (JSON.stringify writes one a string has as
+     \uD83D) is no character: U+FFFD, so the text stays UTF-8 *)
+  let low_at j =
+    j + 6 <= n && s.[j] = '\\' && s.[j + 1] = 'u'
+    && (match int_of_string_opt ("0x" ^ String.sub s (j + 2) 4) with Some lo -> lo >= 0xDC00 && lo < 0xE000 | None -> false)
   in
   let str () =
     incr i;
@@ -158,11 +165,12 @@ let parse_json (s : string) : json =
            | 'f' -> Buffer.add_char b '\012'
            | 'u' ->
                let c = hex4 () in
-               if c >= 0xD800 && c < 0xDC00 && !i + 6 <= n && s.[!i] = '\\' && s.[!i + 1] = 'u' then begin
+               if c >= 0xD800 && c < 0xDC00 && low_at !i then begin
                  i := !i + 2;
                  let lo = hex4 () in
                  utf8 b (0x10000 + ((c - 0xD800) lsl 10) + (lo - 0xDC00))
                end
+               else if c >= 0xD800 && c < 0xE000 then utf8 b 0xFFFD
                else utf8 b c
            | c -> Buffer.add_char b c);
           go ()
@@ -257,11 +265,18 @@ let base64 (s : string) : string =
 
 (* ---------- the app ---------- *)
 
-let read_file f =
+(* a file's bytes; with max, None when it has more than that many (found
+   before any of it is read). A file that cannot be read, or gets shorter
+   while it is, is a Sys_error. *)
+let read_file_max ?max f =
   let ic = open_in_bin f in
-  let s = really_input_string ic (in_channel_length ic) in
-  close_in ic;
-  s
+  Fun.protect ~finally:(fun () -> close_in_noerr ic) (fun () ->
+      let n = in_channel_length ic in
+      match max with
+      | Some m when n > m -> None
+      | _ -> (try Some (really_input_string ic n) with End_of_file -> raise (Sys_error (f ^ ": cut short while it was read"))))
+
+let read_file f = match read_file_max f with Some s -> s | None -> assert false
 
 (* A file is written whole or not at all, and survives the machine stopping
    (a crash, a power cut) right after: the text goes to a file beside it, is
@@ -305,6 +320,18 @@ let write_file ?(perms = 0o600) f s =
   with e ->
     (try Sys.remove tmp with Sys_error _ -> ());
     raise e
+
+(* A file the app asked to be written may be the user's own (write_text): one
+   that is there keeps its mode, and a link to it stays a link, the file it
+   leads to being written; a new one is as any program would make it. *)
+let write_user_file path s =
+  let f = try Unix.realpath path with Unix.Unix_error _ -> path in
+  match (Unix.stat f).Unix.st_perm land 0o777 with
+  | exception Unix.Unix_error _ -> write_file ~perms:0o666 f s
+  | perms ->
+      write_file ~perms f s;
+      (* (what the umask took from it) *)
+      (try Unix.chmod f perms with Unix.Unix_error _ -> ())
 
 (* a file whose text is the same as when this run last wrote it is not
    written again (what each terminal printed is saved every minute, mostly
@@ -1204,7 +1231,10 @@ let reconcile (want : (int * (string * string)) list) =
           kill p
       | None ->
           if trace then Printf.printf "stopping %d: no pty fact\n%!" id;
-          kill p; Hashtbl.remove hist id; Hashtbl.remove snapshots id; !drop_vterm id; closed := true)
+          kill p; Hashtbl.remove hist id; Hashtbl.remove snapshots id; !drop_vterm id; closed := true;
+          (* the pages' copies of what it printed go too *)
+          let js = Printf.sprintf "olhost._forget(%d)" id in
+          Hashtbl.iter (fun _ w -> if w.primed then wv_eval w.wid js) windows)
     (Hashtbl.copy procs);
   if !closed then maybe_compact ();
   List.iter (fun (id, (cmd, cwd)) -> if not (Hashtbl.mem procs id) then spawn id cmd cwd) want
@@ -1566,13 +1596,19 @@ let compute ~boot ?viewer (given : (string * C.value list) list) =
 (* A window's page: what a tick for it derives, its state and outputs dropped;
    with the set_text a tick asked for (sent to every window: only one with
    the field has it). *)
-let add_value_json b = function
+(* js: for a page (JavaScript, not JSON): an int beyond 2^53 is a BigInt
+   there, as in a browser (olweb.ml); a number would be rounded, and a key
+   the page sends back would name another fact *)
+let js_safe = Z.of_string "9007199254740991"
+
+let add_value_json ?(js = false) b = function
+  | C.VInt z when js && Z.gt (Z.abs z) js_safe -> Buffer.add_string b (Z.to_string z ^ "n")
   | C.VInt z -> Buffer.add_string b (Z.to_string z)
   | C.VStr s -> Buffer.add_string b (json_string s)
   | C.VBool x -> Buffer.add_string b (if x then "true" else "false")
   | _ -> Buffer.add_string b "null"
 
-let render_json ?(set_text = []) out =
+let render_json ?(js = false) ?(set_text = []) out =
   let b = Buffer.create 4096 in
   let rel name rows =
     Buffer.add_string b (json_string name);
@@ -1581,7 +1617,7 @@ let render_json ?(set_text = []) out =
       (fun j vs ->
         if j > 0 then Buffer.add_char b ',';
         Buffer.add_char b '[';
-        List.iteri (fun k v -> if k > 0 then Buffer.add_char b ','; add_value_json b v) vs;
+        List.iteri (fun k v -> if k > 0 then Buffer.add_char b ','; add_value_json ~js b v) vs;
         Buffer.add_char b ']')
       rows;
     Buffer.add_char b ']'
@@ -1626,12 +1662,12 @@ let render ?(set_text = []) (w : win) =
         if set_text = [] && (match w.last_out with Some prev -> prev == out | None -> false) then
           w.stale <- false
         else begin
-          let page = render_json out in
+          let page = render_json ~js:true out in
           (* The cache is the page, never transient commands. Repeated set_text
              commands must still be delivered, without invalidating the page. *)
           w.last_out <- Some out;
           if page <> w.sent || set_text <> [] then begin
-            let js = "olhost._result(" ^ (if set_text = [] then page else render_json ~set_text out) ^ ")" in
+            let js = "olhost._result(" ^ (if set_text = [] then page else render_json ~js:true ~set_text out) ^ ")" in
             w.sent <- page;
             w.stale <- false;
             wv_eval w.wid js
@@ -1848,13 +1884,13 @@ let tick ?viewer (given : (string * C.value list) list) =
         (function
           | [ _; C.VInt id; C.VStr path ] when small id <> None ->
               let id = Z.to_int id in
-              (match read_file path with
-               | s when String.length s <= 4 * 1024 * 1024 ->
+              (match read_file_max ~max:(4 * 1024 * 1024) path with
+               | Some s ->
                    Hashtbl.replace texts id s;
                    let js = text_js id s in
                    Hashtbl.iter (fun _ w -> if w.primed then wv_eval w.wid js) windows;
                    Queue.add ("text_read", [ vint id; vint 0 ]) pending
-               | _ -> Queue.add ("text_read", [ vint id; vint 2 ]) pending
+               | None -> Queue.add ("text_read", [ vint id; vint 2 ]) pending
                | exception Sys_error _ -> Queue.add ("text_read", [ vint id; vint 1 ]) pending)
           | _ -> ())
         (rows "read_text");
@@ -1863,17 +1899,17 @@ let tick ?viewer (given : (string * C.value list) list) =
       List.iter
         (function
           | [ _; C.VInt id; C.VStr path ] -> (
-              match read_file path with
-              | s when String.length s > 4 * 1024 * 1024 -> Queue.add ("file_read", [ C.VInt id; vint 2; vstr "" ]) pending
-              | s when not (C.utf8_valid s) -> Queue.add ("file_read", [ C.VInt id; vint 3; vstr "" ]) pending
-              | s -> Queue.add ("file_read", [ C.VInt id; vint 0; vstr s ]) pending
+              match read_file_max ~max:(4 * 1024 * 1024) path with
+              | None -> Queue.add ("file_read", [ C.VInt id; vint 2; vstr "" ]) pending
+              | Some s when not (C.utf8_valid s) -> Queue.add ("file_read", [ C.VInt id; vint 3; vstr "" ]) pending
+              | Some s -> Queue.add ("file_read", [ C.VInt id; vint 0; vstr s ]) pending
               | exception Sys_error _ -> Queue.add ("file_read", [ C.VInt id; vint 1; vstr "" ]) pending)
           | _ -> ())
         (rows "read_file");
       List.iter
         (function
           | [ _; C.VInt id; C.VStr path; C.VStr text ] -> (
-              match mkdir_p (Filename.dirname path); write_file path text with
+              match mkdir_p (Filename.dirname path); write_user_file path text with
               | () -> Queue.add ("text_written", [ C.VInt id; vint 0; vstr "" ]) pending
               | exception Sys_error m -> Queue.add ("text_written", [ C.VInt id; vint 1; vstr m ]) pending)
           | _ -> ())
@@ -2156,7 +2192,7 @@ let term_page (t : vterm) =
                 (fun j vs ->
                   if j > 0 then Buffer.add_char b ',';
                   Buffer.add_char b '[';
-                  List.iteri (fun k v -> if k > 0 then Buffer.add_char b ','; add_value_json b v) vs;
+                  List.iteri (fun k v -> if k > 0 then Buffer.add_char b ','; add_value_json ~js:true b v) vs;
                   Buffer.add_char b ']')
                 (rows_of out name);
               Buffer.add_char b ']')
@@ -2297,6 +2333,8 @@ let pump () =
         while not (Queue.is_empty pending) do
           let name, vs = Queue.pop pending in
           cli_answered := false;
+          (* (the events after one whose tick fails still get theirs) *)
+          (try
           if name = "exec_batch_done" then begin
             (* every batched command that ended since, in this one tick: a
                tick costs the same however little it carries; one fact an id *)
@@ -2311,7 +2349,8 @@ let pump () =
             tick (more [ (name, vs) ] [ id_of vs ])
           end
           else
-          tick [ (name, vs) ];
+          tick [ (name, vs) ]
+           with e -> prerr_endline ("ol-desktop: the tick for " ^ name ^ " failed: " ^ Printexc.to_string e));
           match (name, vs) with
           | "cli", C.VInt conn :: _ when not !cli_answered -> cli_reply (Z.to_int conn) "error: unknown command (try: terminol cli help)\n"
           | _ -> ()
@@ -2460,9 +2499,19 @@ and handle_event (kind, h, code, data) =
 
 let of_json (t : C.ty) (j : json) : C.value =
   match (t, j) with
-  | C.TInt, JNum f -> C.VInt (Z.of_float (Float.round f))
+  | C.TInt, JNum f when Float.is_finite f -> C.VInt (Z.of_float (Float.round f))
+  (* an int beyond 2^53, a BigInt in the page, comes as its digits (oldesk.js) *)
+  | C.TInt, JStr s
+    when s <> "" && s <> "-" && String.length s <= 4096
+         && String.for_all (fun c -> c >= '0' && c <= '9') (if s.[0] = '-' then String.sub s 1 (String.length s - 1) else s) ->
+      C.VInt (Z.of_string s)
   | C.TStr, JStr s -> C.VStr s
-  | C.TStr, JNum f -> C.VStr (Printf.sprintf "%g" f)
+  (* a number where text is wanted: all its digits (%g alone keeps six: 1.23457e+06 for 1234567) *)
+  | C.TStr, JNum f when Float.is_integer f && Float.abs f < 1e21 -> C.VStr (Printf.sprintf "%.0f" (f +. 0.))
+  | C.TStr, JNum f when Float.is_finite f ->
+      let digits p = Printf.sprintf "%.*g" p f in
+      let exact t = float_of_string_opt t = Some f in
+      C.VStr (if exact (digits 15) then digits 15 else if exact (digits 16) then digits 16 else digits 17)
   | C.TBool, JBool b -> C.VBool b
   | _ -> raise Bad_json
 
@@ -2490,7 +2539,7 @@ let pasted s =
 let on_call wid name id req =
   (try
      match (name, parse_json req) with
-     | "__ol_tick", JArr [ JObj given ] -> (
+     | "__ol_tick", JArr (JObj given :: first) -> (
          (* --watch: a rebuilt app is loaded at the next tick *)
          (if flag "--watch" then
             let m = try (Unix.stat app_file).Unix.st_mtime with Unix.Unix_error _ -> !app_mtime in
@@ -2515,6 +2564,14 @@ let on_call wid name id req =
          match Hashtbl.find_opt windows wid with
          | None -> ()
          | Some w ->
+             (* A page's first tick (oldesk.js says so). One from a window whose
+                page ran already is a page loaded again (F5 in the web view):
+                it has nothing of what the one before was sent, so it gets its
+                page, and its terminals, anew. *)
+             if first = [ JBool true ] && w.primed then begin
+               w.primed <- false; w.sent <- ""; w.last_out <- None; w.shown <- None;
+               Hashtbl.filter_map_inplace (fun (wid', _) v -> if wid' = wid then None else Some v) attached
+             end;
              prime w;
              drain ();
              flush_titles ();
@@ -2603,7 +2660,10 @@ let on_call wid name id req =
              pty_resize p.h (int_of_float cols) (int_of_float rows)
          | _ -> ())
      | _ -> ()
-   with Bad_json -> prerr_endline ("ol-desktop: a malformed call from the page: " ^ name));
+   with
+   | Bad_json -> prerr_endline ("ol-desktop: a malformed call from the page: " ^ name)
+   (* the call is still answered, and what failed is said *)
+   | e -> prerr_endline ("ol-desktop: the page's call " ^ name ^ " failed: " ^ Printexc.to_string e));
   wv_return wid id 0 ""
 
 (* OCaml is entered from the windows' loop, and from loops that run inside

@@ -15,11 +15,21 @@
   const watchers = new Map(); // pipe id -> Set of callbacks
   const decode = s => { const b = atob(s), u = new Uint8Array(b.length); for (let i = 0; i < b.length; i++) u[i] = b.charCodeAt(i); return u; };
 
+  // An int beyond 2^53 is a BigInt here (the host writes it so, as ol.js
+  // does); it goes back to the host as its digits, since a call's arguments
+  // are JSON, which has no BigInt.
+  const plain = v => typeof v === "bigint" ? v.toString()
+    : Array.isArray(v) ? v.map(plain)
+    : v && typeof v === "object" ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, plain(x)]))
+    : v;
+  let fresh = true;
   const host = {
     inputs: () => OL_INPUTS,
     // a web page (http or https) in the system's browser
     open: url => { __ol_open(String(url)); },
-    tick: inputs => { __ol_tick(inputs); },
+    // (a page's first tick says so: the host sends a page that starts anew,
+    // loaded again, all it had sent the one before)
+    tick: inputs => { const first = fresh; fresh = false; __ol_tick(plain(inputs), first); },
     handle: null, // set by ol-dom.js
     act: null,    // set by ol-dom.js
     _result(r) { if (host.handle) host.handle(r); },
@@ -31,7 +41,14 @@
       while (h.size > HIST_MAX && h.chunks.length > 1) h.size -= h.chunks.shift().length;
       for (const cb of subs.get(id) || []) cb(bytes);
     },
-    _forget(id) { hist.delete(id); },
+    // process ID is gone, and what it printed; a view still there is one of
+    // the next process of that id, whose output it has to ask for again
+    _forget(id) {
+      hist.delete(id);
+      asked.delete(id);
+      const s = subs.get(id);
+      if (s && s.size) { asked.add(id); __ol_pty_attach(id); }
+    },
     // what a pipe(rid, id, cmd, cwd) printed: olhost.text.get(id), and
     // olhost.text.watch(id, cb) for each new output (returns a function that stops it)
     _text(id, s) {
@@ -142,14 +159,22 @@
     reportShown();
   };
   const termOf = t => t && t.closest ? t.closest("[data-term]") : null;
+  const MAC = /Mac/.test(navigator.platform || navigator.userAgent);
   document.addEventListener("keydown", e => {
     const el = termOf(e.target);
     if (!el || e.isComposing || e.key === "Dead" || e.key === "Process") return;
+    // A character typed with AltGr (Windows says ctrl+alt are down) or, on a
+    // Mac, with Option is that character, not a control or an alt key: "@",
+    // "{", "[", "\\" and "|" are typed so on many keyboards.
+    const typed = e.key.length <= 2 && e.key !== " " && !/^F\d$/.test(e.key);
+    const altgr = typed && !!(e.getModifierState && e.getModifierState("AltGraph"));
+    const option = typed && MAC && e.altKey && !e.ctrlKey && !e.metaKey;
+    const ctrlKey = e.ctrlKey && !altgr, altKey = e.altKey && !altgr && !option;
     // the app's own keys (data-keys) are the app's
     let k = e.key.toLowerCase();
     if (k === " ") k = "space";
-    const mod = e.ctrlKey || e.metaKey;
-    const combo = (mod ? "mod+" : "") + (e.altKey ? "alt+" : "") + (e.shiftKey && (mod || e.altKey || k.length > 1) ? "shift+" : "") + k;
+    const mod = ctrlKey || e.metaKey;
+    const combo = (mod ? "mod+" : "") + (altKey ? "alt+" : "") + (e.shiftKey && (mod || altKey || k.length > 1) ? "shift+" : "") + k;
     if (el.dataset.keys && el.dataset.keys.split(/\s+/).includes(combo)) return;
     // copy what is selected; paste what is copied
     const sel = String(window.getSelection && window.getSelection());
@@ -163,7 +188,7 @@
     }
     if (["Shift", "Control", "Alt", "Meta", "CapsLock"].includes(e.key)) return;
     e.preventDefault();
-    const mods = (e.shiftKey ? 1 : 0) + (e.altKey ? 2 : 0) + (e.ctrlKey ? 4 : 0) + (e.metaKey ? 8 : 0);
+    const mods = (e.shiftKey ? 1 : 0) + (altKey ? 2 : 0) + (ctrlKey ? 4 : 0) + (e.metaKey ? 8 : 0);
     __ol_term(+el.dataset.term, "key", e.key, mods, e.key.length <= 2 ? e.key : "");
   }, true);
   document.addEventListener("paste", e => {
@@ -328,7 +353,7 @@
   // On macOS a frameless window keeps the OS's own buttons, over the page's
   // top left: the root has the class ol-mac, so a page's title bar leaves
   // them room and draws no min, max or close of its own.
-  if (/Mac/.test(navigator.platform || navigator.userAgent)) document.documentElement.classList.add("ol-mac");
+  if (MAC) document.documentElement.classList.add("ol-mac");
   host.maximized = false;
   host._maximized = m => { host.maximized = m; document.documentElement.classList.toggle("ol-maximized", m); };
   document.addEventListener("mousedown", e => {
